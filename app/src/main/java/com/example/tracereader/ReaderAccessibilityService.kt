@@ -2,9 +2,9 @@ package com.example.tracereader
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -19,7 +19,7 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     data class WordBox(val rect: RectF, val word: String)
 
-    private val words = ArrayList<WordBox>()
+    @Volatile private var words: List<WordBox> = emptyList()
     private val wordRegex = Regex("[\\p{L}\\p{N}]+(?:['’-][\\p{L}\\p{N}]+)*")
     private lateinit var wm: WindowManager
     private var toggle: TextView? = null
@@ -33,13 +33,12 @@ class ReaderAccessibilityService : AccessibilityService() {
         addToggle()
     }
 
+    // Keep the word map fresh in the background, throttled to about 3 times per second
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (overlay == null) return
-        val now = System.currentTimeMillis()
-        if (now - lastSnap > 300) {
-            lastSnap = now
-            snapshot()
-        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSnap < 300) return
+        lastSnap = now
+        snapshot()
     }
 
     override fun onInterrupt() {}
@@ -51,42 +50,45 @@ class ReaderAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    // Reads visible text in the active window and maps each word to screen bounds
+    // Rebuilds the word map from the active window. Words without exact
+    // screen positions are skipped rather than guessed.
     fun snapshot() {
-        words.clear()
-        rootInActiveWindow?.let { walk(it) }
+        val root = rootInActiveWindow ?: return
+        val fresh = ArrayList<WordBox>()
+        collect(root, fresh)
+        words = fresh
+        root.recycle()
     }
 
-    private fun walk(node: AccessibilityNodeInfo) {
+    private fun collect(node: AccessibilityNodeInfo, out: MutableList<WordBox>) {
         val text = node.text
-        if (!text.isNullOrBlank() && node.isVisibleToUser) addWords(node, text.toString())
+        if (!text.isNullOrBlank() && node.isVisibleToUser) {
+            val chars = charBounds(node, text.length)
+            if (chars != null) {
+                for (m in wordRegex.findAll(text)) {
+                    union(chars, m.range.first, m.range.last)?.let {
+                        out.add(WordBox(it, m.value))
+                    }
+                }
+            }
+        }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            walk(child)
+            collect(child, out)
             child.recycle()
         }
     }
 
-    private fun addWords(node: AccessibilityNodeInfo, text: String) {
-        val charRects = charBounds(node, text.length)
-        val nodeBox = Rect().also { node.getBoundsInScreen(it) }
-        for (m in wordRegex.findAll(text)) {
-            val first = m.range.first
-            val last = m.range.last
-            val rect = if (charRects != null) union(charRects, first, last)
-                       else proportional(nodeBox, text.length, first, last)
-            if (rect != null) words.add(WordBox(rect, m.value))
-        }
-    }
-
-    // Per-character bounds, where the app supplies them
+    // Exact per-character screen bounds, when the app provides them
     private fun charBounds(node: AccessibilityNodeInfo, length: Int): Array<RectF?>? {
         if (length == 0) return null
         val args = Bundle().apply {
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, 0)
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, length)
         }
-        node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY, args)
+        if (!node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY, args)) {
+            return null
+        }
         val raw = node.extras.getParcelableArray(
             AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY
         ) ?: return null
@@ -100,16 +102,6 @@ class ReaderAccessibilityService : AccessibilityService() {
             if (out == null) out = RectF(r) else out.union(r)
         }
         return out
-    }
-
-    // Fallback when the app gives no character bounds: split the node evenly
-    private fun proportional(box: Rect, total: Int, from: Int, to: Int): RectF? {
-        if (total == 0) return null
-        val w = box.width().toFloat() / total
-        return RectF(
-            box.left + from * w, box.top.toFloat(),
-            box.left + (to + 1) * w, box.bottom.toFloat()
-        )
     }
 
     // Nearest word to a screen point, within about 40px
