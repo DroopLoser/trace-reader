@@ -12,6 +12,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.TextView
 
 class ReaderAccessibilityService : AccessibilityService() {
@@ -19,9 +20,8 @@ class ReaderAccessibilityService : AccessibilityService() {
     companion object {
         var instance: ReaderAccessibilityService? = null
 
-        // Highlighting and the button work only in these apps.
-        // Add your PDF viewer's package name here.
-        val READING_APPS = setOf(
+        // Used until you choose apps in the Trace Reader screen
+        val DEFAULT_APPS = setOf(
             "com.android.chrome",
             "com.whatsapp",
             "com.google.android.apps.docs",
@@ -37,10 +37,12 @@ class ReaderAccessibilityService : AccessibilityService() {
     private val wordRegex = Regex("[\\p{L}\\p{N}]+(?:['’-][\\p{L}\\p{N}]+)*")
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
+    private lateinit var prefs: android.content.SharedPreferences
     private var toggle: TextView? = null
     private var toggleLp: WindowManager.LayoutParams? = null
     private var overlay: HighlightOverlay? = null
-    private var currentPackage: String? = null
+    private var foregroundPkg: String? = null
+    private var lastCheck = 0L
     private var lastSnap = 0L
     private var maxWordHeight = 0f
     private var maxWordWidth = 0f
@@ -48,23 +50,23 @@ class ReaderAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
         val dm = resources.displayMetrics
         maxWordHeight = 48f * dm.density
         maxWordWidth = dm.widthPixels * 0.5f
         addToggle()
-        updateForeground()
+        refreshForeground()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
-        currentPackage = pkg
-        updateForeground()
-        if (!isReadingApp()) return
-
         val now = SystemClock.uptimeMillis()
-        if (now - lastSnap < 300) return
-        lastSnap = now
-        snapshot()
+        if (now - lastCheck < 250) return
+        lastCheck = now
+        refreshForeground()
+        if (overlay != null && isReadingApp() && now - lastSnap >= 300) {
+            lastSnap = now
+            snapshot()
+        }
     }
 
     override fun onInterrupt() {}
@@ -72,34 +74,55 @@ class ReaderAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         removeOverlay()
         toggle?.let { wm.removeView(it) }
+        toggle = null
         instance = null
         super.onDestroy()
     }
 
-    // Layers 1 and 3: show the button and allow highlighting only in reading apps.
-    // Leaving a reading app removes the overlay and hides the button.
-    private fun isReadingApp() = currentPackage in READING_APPS
+    private fun readingApps(): Set<String> =
+        prefs.getStringSet(MainActivity.KEY, DEFAULT_APPS) ?: DEFAULT_APPS
 
-    private fun updateForeground() {
-        val reading = isReadingApp()
-        toggle?.visibility = if (reading) View.VISIBLE else View.GONE
-        if (!reading) {
-            removeOverlay()
-            toggle?.text = "Highlight"
+    private fun isReadingApp() = foregroundPkg != null && foregroundPkg in readingApps()
+
+    // Finds the app window in front. Keyboards, the status bar and the quick
+    // settings panel are system windows, so they are ignored and don't cause flicker.
+    private fun findForegroundPackage(): String? {
+        val list = windows ?: return null
+        for (w in list) {
+            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) {
+                val root = w.root ?: continue
+                val pkg = root.packageName?.toString()
+                root.recycle()
+                return pkg
+            }
         }
+        return null
     }
 
-    // Rebuilds the word map from the active window, but only if it belongs to a reading app
+    // Only changes the button when the foreground app actually changes
+    private fun refreshForeground() {
+        val pkg = findForegroundPackage()
+        if (pkg == foregroundPkg) return
+        foregroundPkg = pkg
+        val show = isReadingApp()
+        toggle?.let {
+            val want = if (show) View.VISIBLE else View.GONE
+            if (it.visibility != want) it.visibility = want
+        }
+        if (!show) removeOverlay()
+    }
+
+    // Rebuilds the word map, but only from the foreground reading app
     fun snapshot() {
         val root = rootInActiveWindow ?: return
-        if (root.packageName?.toString() != currentPackage) {
+        try {
+            if (root.packageName?.toString() != foregroundPkg) return
+            val fresh = ArrayList<WordBox>()
+            collect(root, fresh)
+            words = fresh
+        } finally {
             root.recycle()
-            return
         }
-        val fresh = ArrayList<WordBox>()
-        collect(root, fresh)
-        words = fresh
-        root.recycle()
     }
 
     private fun collect(node: AccessibilityNodeInfo, out: MutableList<WordBox>) {
@@ -125,8 +148,6 @@ class ReaderAccessibilityService : AccessibilityService() {
         r.width() > 0f && r.height() > 0f &&
             r.height() <= maxWordHeight && r.width() <= maxWordWidth
 
-    // Exact per-character screen bounds. Apps often compute these only for the
-    // node with accessibility focus, so request focus while highlighting is on.
     private fun charBounds(node: AccessibilityNodeInfo, length: Int): Array<RectF?>? {
         if (length == 0) return null
         if (overlay != null) {
@@ -167,27 +188,30 @@ class ReaderAccessibilityService : AccessibilityService() {
         return if (bestD <= 40f * 40f) best else null
     }
 
+    // Button sits bottom right, above the navigation bar, away from the address bar
+    private fun buttonParams() = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.BOTTOM or Gravity.END
+        x = 24
+        y = 140
+    }
+
     private fun addToggle() {
-        val tv = TextView(this).apply {
-            text = "Highlight"
-            textSize = 13f
-            setPadding(28, 16, 28, 16)
-            setBackgroundColor(0xDD1D1A15.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            visibility = View.GONE
-            setOnClickListener { onToggleClicked(this) }
-        }
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            y = 200
-        }
+        val tv = TextView(this)
+        tv.text = "Highlight"
+        tv.textSize = 13f
+        tv.setPadding(28, 16, 28, 16)
+        tv.setBackgroundColor(0xDD1D1A15.toInt())
+        tv.setTextColor(0xFFFFFFFF.toInt())
+        tv.visibility = View.GONE
+        tv.setOnClickListener { onToggleClicked(tv) }
+        val lp = buttonParams()
         wm.addView(tv, lp)
         toggle = tv
         toggleLp = lp
@@ -195,32 +219,39 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     private fun onToggleClicked(label: TextView) {
         if (!isReadingApp()) return
-        if (overlay == null) {
-            val ov = HighlightOverlay(this)
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT
-            )
-            wm.addView(ov, lp)
-            overlay = ov
-            snapshot()
-            // Rebuild once more after the focus request has settled
-            handler.postDelayed({ if (overlay != null) snapshot() }, 150)
-            // Re-add the button so it sits above the overlay and stays tappable
-            toggleLp?.let { wm.removeView(label); wm.addView(label, it) }
-            label.text = "Done"
-        } else {
+        if (overlay != null) {
             removeOverlay()
-            label.text = "Highlight"
+            return
         }
+        val ov = HighlightOverlay(this)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        wm.addView(ov, lp)
+        overlay = ov
+        label.text = "Done"
+        snapshot()
+        // Put the button back on top of the overlay so it stays tappable
+        handler.post { raiseButton() }
+        handler.postDelayed({ if (overlay != null) snapshot() }, 150)
+    }
+
+    private fun raiseButton() {
+        val btn = toggle ?: return
+        val lp = toggleLp ?: return
+        if (overlay == null) return
+        wm.removeView(btn)
+        wm.addView(btn, lp)
     }
 
     private fun removeOverlay() {
         overlay?.let { wm.removeView(it) }
         overlay = null
+        toggle?.text = "Highlight"
     }
 }
