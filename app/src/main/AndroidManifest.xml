@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    
+
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -7,10 +7,6 @@
         </intent>
     </queries>
 
-    <application
-        android:label="@string/app_name"
-        android:theme="@android:style/Theme.DeviceDefault.Light">
-        <!-- rest unchanged -->
     <application
         android:label="@string/app_name"
         android:theme="@android:style/Theme.DeviceDefault.Light">
@@ -34,5 +30,6 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+
     </application>
 </manifest>
