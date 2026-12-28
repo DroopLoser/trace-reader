@@ -4,31 +4,68 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 class MainActivity : Activity() {
+
+    companion object {
+        const val PREFS = "trace_reader"
+        const val KEY = "reading_apps"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val layout = LinearLayout(this).apply {
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val selected = HashSet(
+            prefs.getStringSet(KEY, ReaderAccessibilityService.DEFAULT_APPS)
+                ?: ReaderAccessibilityService.DEFAULT_APPS
+        )
+
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 96, 48, 48)
+            setPadding(40, 80, 40, 40)
         }
-        layout.addView(TextView(this).apply {
-            text = "Trace Reader\n\n" +
-                "1. Tap the button below.\n" +
-                "2. Find Trace Reader in the installed services list and turn it on.\n" +
-                "3. If Android asks, allow restricted settings first.\n" +
-                "4. Open a reading app and tap Highlight at the top right."
-            textSize = 16f
+        root.addView(TextView(this).apply {
+            text = "1. Turn on Trace Reader under Accessibility.\n" +
+                "2. Tick the apps where highlighting should work."
+            textSize = 15f
         })
-        layout.addView(Button(this).apply {
+        root.addView(Button(this).apply {
             text = "Open accessibility settings"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         })
-        setContentView(layout)
+        root.addView(TextView(this).apply {
+            text = "\nReading apps"
+            textSize = 17f
+        })
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val pm = packageManager
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        pm.queryIntentActivities(launcher, 0)
+            .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+            .forEach { (pkg, label) ->
+                list.addView(CheckBox(this).apply {
+                    text = "$label\n$pkg"
+                    isChecked = pkg in selected
+                    setOnCheckedChangeListener { _, on ->
+                        if (on) selected.add(pkg) else selected.remove(pkg)
+                        prefs.edit().putStringSet(KEY, HashSet(selected)).apply()
+                    }
+                })
+            }
+
+        val scroll = ScrollView(this).apply { addView(list) }
+        root.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        setContentView(root)
     }
 }
