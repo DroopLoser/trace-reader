@@ -80,8 +80,13 @@ class ReaderAccessibilityService : AccessibilityService() {
     }
 
     // Exact per-character screen bounds, when the app provides them
+    // Exact per-character screen bounds. Apps often compute these only for the
+    // node with accessibility focus, so request focus first when highlighting.
     private fun charBounds(node: AccessibilityNodeInfo, length: Int): Array<RectF?>? {
         if (length == 0) return null
+        if (overlay != null) {
+            node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+        }
         val args = Bundle().apply {
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, 0)
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, length)
@@ -144,7 +149,6 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     private fun onToggleClicked(label: TextView) {
         if (overlay == null) {
-            snapshot()
             val ov = HighlightOverlay(this)
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -156,6 +160,7 @@ class ReaderAccessibilityService : AccessibilityService() {
             )
             wm.addView(ov, lp)
             overlay = ov
+            snapshot()
             // Re-add the button so it sits above the overlay and stays tappable
             toggleLp?.let { wm.removeView(label); wm.addView(label, it) }
             label.text = "Done"
