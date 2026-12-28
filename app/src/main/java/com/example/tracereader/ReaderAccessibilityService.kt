@@ -4,8 +4,11 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -15,26 +18,49 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     companion object {
         var instance: ReaderAccessibilityService? = null
+
+        // Highlighting and the button work only in these apps.
+        // Add your PDF viewer's package name here.
+        val READING_APPS = setOf(
+            "com.android.chrome",
+            "com.whatsapp",
+            "com.google.android.apps.docs",
+            "com.adobe.reader",
+            "com.amazon.kindle",
+            "com.google.android.apps.nbu.files"
+        )
     }
 
     data class WordBox(val rect: RectF, val word: String)
 
     @Volatile private var words: List<WordBox> = emptyList()
     private val wordRegex = Regex("[\\p{L}\\p{N}]+(?:['’-][\\p{L}\\p{N}]+)*")
+    private val handler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private var toggle: TextView? = null
     private var toggleLp: WindowManager.LayoutParams? = null
     private var overlay: HighlightOverlay? = null
+    private var currentPackage: String? = null
     private var lastSnap = 0L
+    private var maxWordHeight = 0f
+    private var maxWordWidth = 0f
 
     override fun onServiceConnected() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val dm = resources.displayMetrics
+        maxWordHeight = 48f * dm.density
+        maxWordWidth = dm.widthPixels * 0.5f
         addToggle()
+        updateForeground()
     }
 
-    // Keep the word map fresh in the background, throttled to about 3 times per second
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString() ?: return
+        currentPackage = pkg
+        updateForeground()
+        if (!isReadingApp()) return
+
         val now = SystemClock.uptimeMillis()
         if (now - lastSnap < 300) return
         lastSnap = now
@@ -50,10 +76,26 @@ class ReaderAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    // Rebuilds the word map from the active window. Words without exact
-    // screen positions are skipped rather than guessed.
+    // Layers 1 and 3: show the button and allow highlighting only in reading apps.
+    // Leaving a reading app removes the overlay and hides the button.
+    private fun isReadingApp() = currentPackage in READING_APPS
+
+    private fun updateForeground() {
+        val reading = isReadingApp()
+        toggle?.visibility = if (reading) View.VISIBLE else View.GONE
+        if (!reading) {
+            removeOverlay()
+            toggle?.text = "Highlight"
+        }
+    }
+
+    // Rebuilds the word map from the active window, but only if it belongs to a reading app
     fun snapshot() {
         val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != currentPackage) {
+            root.recycle()
+            return
+        }
         val fresh = ArrayList<WordBox>()
         collect(root, fresh)
         words = fresh
@@ -66,9 +108,8 @@ class ReaderAccessibilityService : AccessibilityService() {
             val chars = charBounds(node, text.length)
             if (chars != null) {
                 for (m in wordRegex.findAll(text)) {
-                    union(chars, m.range.first, m.range.last)?.let {
-                        out.add(WordBox(it, m.value))
-                    }
+                    val r = union(chars, m.range.first, m.range.last) ?: continue
+                    if (isWordSized(r)) out.add(WordBox(r, m.value))
                 }
             }
         }
@@ -79,9 +120,13 @@ class ReaderAccessibilityService : AccessibilityService() {
         }
     }
 
-    // Exact per-character screen bounds, when the app provides them
+    // A single word is never a whole line or paragraph
+    private fun isWordSized(r: RectF) =
+        r.width() > 0f && r.height() > 0f &&
+            r.height() <= maxWordHeight && r.width() <= maxWordWidth
+
     // Exact per-character screen bounds. Apps often compute these only for the
-    // node with accessibility focus, so request focus first when highlighting.
+    // node with accessibility focus, so request focus while highlighting is on.
     private fun charBounds(node: AccessibilityNodeInfo, length: Int): Array<RectF?>? {
         if (length == 0) return null
         if (overlay != null) {
@@ -129,6 +174,7 @@ class ReaderAccessibilityService : AccessibilityService() {
             setPadding(28, 16, 28, 16)
             setBackgroundColor(0xDD1D1A15.toInt())
             setTextColor(0xFFFFFFFF.toInt())
+            visibility = View.GONE
             setOnClickListener { onToggleClicked(this) }
         }
         val lp = WindowManager.LayoutParams(
@@ -148,6 +194,7 @@ class ReaderAccessibilityService : AccessibilityService() {
     }
 
     private fun onToggleClicked(label: TextView) {
+        if (!isReadingApp()) return
         if (overlay == null) {
             val ov = HighlightOverlay(this)
             val lp = WindowManager.LayoutParams(
@@ -161,6 +208,8 @@ class ReaderAccessibilityService : AccessibilityService() {
             wm.addView(ov, lp)
             overlay = ov
             snapshot()
+            // Rebuild once more after the focus request has settled
+            handler.postDelayed({ if (overlay != null) snapshot() }, 150)
             // Re-add the button so it sits above the overlay and stays tappable
             toggleLp?.let { wm.removeView(label); wm.addView(label, it) }
             label.text = "Done"
