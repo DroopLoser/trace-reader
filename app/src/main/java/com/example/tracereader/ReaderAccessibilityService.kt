@@ -224,7 +224,6 @@ class ReaderAccessibilityService : AccessibilityService() {
     fun forwardMove(x: Float, y: Float) {
         if (!active || ended) return
         pending.add(PointF(x, y))
-        // The chain sends pending points as each segment completes
     }
 
     fun forwardEnd(x: Float, y: Float) {
