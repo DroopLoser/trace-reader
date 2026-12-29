@@ -101,9 +101,11 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     // Only changes the button when the foreground app actually changes
     private fun refreshForeground() {
-        val pkg = findForegroundPackage()
-        if (pkg == foregroundPkg) return
-        foregroundPkg = pkg
+        val found = findForegroundPackage()
+        // While highlighting, ignore a momentary loss of focus
+        if (found == null && overlay != null) return
+        if (found == pkg()) return
+        foregroundPkg = found
         val show = isReadingApp()
         toggle?.let {
             val want = if (show) View.VISIBLE else View.GONE
@@ -112,6 +114,7 @@ class ReaderAccessibilityService : AccessibilityService() {
         if (!show) removeOverlay()
     }
 
+    private fun pkg(): String? = foregroundPkg
     // Rebuilds the word map, but only from the foreground reading app
     fun snapshot() {
         val list = windows
@@ -240,7 +243,8 @@ class ReaderAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
