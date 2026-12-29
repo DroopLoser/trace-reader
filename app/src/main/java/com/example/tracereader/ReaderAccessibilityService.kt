@@ -114,15 +114,27 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     // Rebuilds the word map, but only from the foreground reading app
     fun snapshot() {
-        val root = rootInActiveWindow ?: return
+        val root = rootInActiveWindow
+        if (root == null) { setStatus("no window"); return }
         try {
-            if (root.packageName?.toString() != foregroundPkg) return
+            if (root.packageName?.toString() != foregroundPkg) {
+                setStatus("pkg mismatch")
+                return
+            }
             val fresh = ArrayList<WordBox>()
             collect(root, fresh)
             words = fresh
+            setStatus("${fresh.size} words")
         } finally {
             root.recycle()
         }
+    }
+
+    // Shows the word count on the button while highlighting is on
+    private fun setStatus(s: String) {
+        if (overlay == null) return
+        val t = "Done · $s"
+        if (toggle?.text?.toString() != t) toggle?.text = t
     }
 
     private fun collect(node: AccessibilityNodeInfo, out: MutableList<WordBox>) {
