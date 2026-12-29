@@ -1,7 +1,10 @@
 package com.example.tracereader
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.PointF
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.Handler
@@ -19,6 +22,7 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     companion object {
         var instance: ReaderAccessibilityService? = null
+        private const val SEG_MS = 20L
 
         val DEFAULT_APPS = setOf(
             "com.android.chrome",
@@ -42,8 +46,20 @@ class ReaderAccessibilityService : AccessibilityService() {
     private var overlay: HighlightOverlay? = null
     private var foregroundPkg: String? = null
     private var lastCheck = 0L
+    private var lastSnap = 0L
     private var maxWordHeight = 0f
     private var maxWordWidth = 0f
+
+    // Gesture forwarding state. Strokes are chained: each segment continues the previous one,
+    // and the next segment is sent only after the previous one completes.
+    private val pending = ArrayList<PointF>()
+    private var anchorX = 0f
+    private var anchorY = 0f
+    private var prevStroke: GestureDescription.StrokeDescription? = null
+    private var lastWillContinue = false
+    private var inFlight = false
+    private var active = false
+    private var ended = false
 
     override fun onServiceConnected() {
         instance = this
@@ -56,18 +72,26 @@ class ReaderAccessibilityService : AccessibilityService() {
         refreshForeground()
     }
 
-    // Only checks which app is in front. It never reads or scrolls the page.
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastCheck < 250) return
-        lastCheck = now
-        refreshForeground()
+        if (now - lastCheck >= 250) {
+            lastCheck = now
+            refreshForeground()
+        }
+        // While highlighting, keep the word map in step with scrolling.
+        // Reading positions never focuses or scrolls anything.
+        if (overlay != null && event?.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED &&
+            now - lastSnap >= 250) {
+            lastSnap = now
+            snapshot()
+        }
     }
 
     override fun onInterrupt() {}
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        finish()
         removeOverlay()
         toggle?.let { wm.removeView(it) }
         toggle = null
@@ -80,7 +104,6 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     private fun isReadingApp() = foregroundPkg != null && foregroundPkg in readingApps()
 
-    // The app window in front. Keyboards and system panels are ignored.
     private fun findForegroundPackage(): String? {
         val list = windows ?: return null
         for (w in list) {
@@ -98,7 +121,7 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     private fun refreshForeground() {
         val found = findForegroundPackage()
-        // Ignore a brief focus loss while highlighting, so the overlay doesn't drop
+        // Ignore a brief focus loss while highlighting so the overlay doesn't drop
         if (found == null && overlay != null) return
         if (found == foregroundPkg) return
         foregroundPkg = found
@@ -110,8 +133,7 @@ class ReaderAccessibilityService : AccessibilityService() {
         if (!show) removeOverlay()
     }
 
-    // Reads the word positions of the reading app's page once. Called only when
-    // you tap Highlight, so nothing scrolls or loops.
+    // Reads word positions from the reading app's window. Never focuses or scrolls.
     fun snapshot() {
         val list = windows ?: return
         val fresh = ArrayList<WordBox>()
@@ -148,12 +170,10 @@ class ReaderAccessibilityService : AccessibilityService() {
         }
     }
 
-    // A single word is never a whole line or paragraph
     private fun isWordSized(r: RectF) =
         r.width() > 0f && r.height() > 0f &&
             r.height() <= maxWordHeight && r.width() <= maxWordWidth
 
-    // Exact per-character screen positions. No focus action is performed here.
     private fun charBounds(node: AccessibilityNodeInfo, length: Int): Array<RectF?>? {
         if (length == 0) return null
         val args = Bundle().apply {
@@ -178,7 +198,7 @@ class ReaderAccessibilityService : AccessibilityService() {
         return out
     }
 
-    // Nearest word to a screen point, within about 40px
+    // Word under a screen point, within about 40px
     fun wordAt(x: Float, y: Float): WordBox? {
         var best: WordBox? = null
         var bestD = Float.MAX_VALUE
@@ -190,6 +210,87 @@ class ReaderAccessibilityService : AccessibilityService() {
         }
         return if (bestD <= 40f * 40f) best else null
     }
+
+    // ---- Gesture forwarding (called by HighlightOverlay) ----
+
+    fun forwardStart(x: Float, y: Float) {
+        finish()
+        anchorX = x
+        anchorY = y
+        active = true
+        pump()
+    }
+
+    fun forwardMove(x: Float, y: Float) {
+        if (!active || ended) return
+        pending.add(PointF(x, y))
+        // The chain sends pending points as each segment completes
+    }
+
+    fun forwardEnd(x: Float, y: Float) {
+        if (!active) return
+        pending.add(PointF(x, y))
+        ended = true
+        if (!inFlight) pump()
+    }
+
+    fun forwardCancel() {
+        if (!active) return
+        ended = true
+        if (!inFlight) pump()
+    }
+
+    private fun pump() {
+        if (inFlight || !active) return
+        val path = Path()
+        path.moveTo(anchorX, anchorY)
+        for (p in pending) path.lineTo(p.x, p.y)
+        if (pending.isEmpty()) path.lineTo(anchorX + 0.5f, anchorY)
+        val last = if (pending.isEmpty()) PointF(anchorX, anchorY) else pending.last()
+        pending.clear()
+        anchorX = last.x
+        anchorY = last.y
+
+        val willContinue = !ended
+        val prev = prevStroke
+        val stroke = if (prev != null) {
+            prev.continueStroke(path, 0, SEG_MS, willContinue)
+        } else {
+            GestureDescription.StrokeDescription(path, 0, SEG_MS, willContinue)
+        }
+        prevStroke = stroke
+        lastWillContinue = willContinue
+        inFlight = true
+
+        val ok = dispatchGesture(
+            GestureDescription.Builder().addStroke(stroke).build(),
+            object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) {
+                    inFlight = false
+                    if (!lastWillContinue) finish() else pump()
+                }
+
+                override fun onCancelled(g: GestureDescription?) {
+                    inFlight = false
+                    finish()
+                }
+            },
+            null
+        )
+        if (!ok) {
+            inFlight = false
+            finish()
+        }
+    }
+
+    private fun finish() {
+        active = false
+        ended = false
+        prevStroke = null
+        pending.clear()
+    }
+
+    // ---- Button and overlay ----
 
     private fun buttonParams() = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT,
@@ -245,11 +346,11 @@ class ReaderAccessibilityService : AccessibilityService() {
             wm.removeView(label)
             wm.addView(label, it)
         }
-        // One refresh after the overlay settles, still without touching the page
         handler.postDelayed({ if (overlay != null) snapshot() }, 200)
     }
 
     private fun removeOverlay() {
+        if (active) forwardCancel()
         overlay?.let { wm.removeView(it) }
         overlay = null
         toggle?.text = "Highlight"
