@@ -20,7 +20,6 @@ class ReaderAccessibilityService : AccessibilityService() {
     companion object {
         var instance: ReaderAccessibilityService? = null
 
-        // Used until you choose apps in the Trace Reader screen
         val DEFAULT_APPS = setOf(
             "com.android.chrome",
             "com.whatsapp",
@@ -43,7 +42,6 @@ class ReaderAccessibilityService : AccessibilityService() {
     private var overlay: HighlightOverlay? = null
     private var foregroundPkg: String? = null
     private var lastCheck = 0L
-    private var lastSnap = 0L
     private var maxWordHeight = 0f
     private var maxWordWidth = 0f
 
@@ -58,20 +56,18 @@ class ReaderAccessibilityService : AccessibilityService() {
         refreshForeground()
     }
 
+    // Only checks which app is in front. It never reads or scrolls the page.
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val now = SystemClock.uptimeMillis()
         if (now - lastCheck < 250) return
         lastCheck = now
         refreshForeground()
-        if (overlay != null && isReadingApp() && now - lastSnap >= 300) {
-            lastSnap = now
-            snapshot()
-        }
     }
 
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         removeOverlay()
         toggle?.let { wm.removeView(it) }
         toggle = null
@@ -84,27 +80,27 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     private fun isReadingApp() = foregroundPkg != null && foregroundPkg in readingApps()
 
-    // Finds the app window in front. Keyboards, the status bar and the quick
-    // settings panel are system windows, so they are ignored and don't cause flicker.
+    // The app window in front. Keyboards and system panels are ignored.
     private fun findForegroundPackage(): String? {
         val list = windows ?: return null
         for (w in list) {
             if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) {
                 val root = w.root ?: continue
-                val pkg = root.packageName?.toString()
-                root.recycle()
-                return pkg
+                try {
+                    return root.packageName?.toString()
+                } finally {
+                    root.recycle()
+                }
             }
         }
         return null
     }
 
-    // Only changes the button when the foreground app actually changes
     private fun refreshForeground() {
         val found = findForegroundPackage()
-        // While highlighting, ignore a momentary loss of focus
+        // Ignore a brief focus loss while highlighting, so the overlay doesn't drop
         if (found == null && overlay != null) return
-        if (found == pkg()) return
+        if (found == foregroundPkg) return
         foregroundPkg = found
         val show = isReadingApp()
         toggle?.let {
@@ -114,11 +110,10 @@ class ReaderAccessibilityService : AccessibilityService() {
         if (!show) removeOverlay()
     }
 
-    private fun pkg(): String? = foregroundPkg
-    // Rebuilds the word map, but only from the foreground reading app
+    // Reads the word positions of the reading app's page once. Called only when
+    // you tap Highlight, so nothing scrolls or loops.
     fun snapshot() {
-        val list = windows
-        if (list == null) { setStatus("no windows"); return }
+        val list = windows ?: return
         val fresh = ArrayList<WordBox>()
         for (w in list) {
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
@@ -130,14 +125,6 @@ class ReaderAccessibilityService : AccessibilityService() {
             }
         }
         words = fresh
-        setStatus("${fresh.size} words")
-    }
-
-    // Shows the word count on the button while highlighting is on
-    private fun setStatus(s: String) {
-        if (overlay == null) return
-        val t = "Done · $s"
-        if (toggle?.text?.toString() != t) toggle?.text = t
     }
 
     private fun collect(node: AccessibilityNodeInfo, out: MutableList<WordBox>) {
@@ -153,8 +140,11 @@ class ReaderAccessibilityService : AccessibilityService() {
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            collect(child, out)
-            child.recycle()
+            try {
+                collect(child, out)
+            } finally {
+                child.recycle()
+            }
         }
     }
 
@@ -163,11 +153,9 @@ class ReaderAccessibilityService : AccessibilityService() {
         r.width() > 0f && r.height() > 0f &&
             r.height() <= maxWordHeight && r.width() <= maxWordWidth
 
+    // Exact per-character screen positions. No focus action is performed here.
     private fun charBounds(node: AccessibilityNodeInfo, length: Int): Array<RectF?>? {
         if (length == 0) return null
-        if (overlay != null) {
-            node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
-        }
         val args = Bundle().apply {
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, 0)
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, length)
@@ -203,7 +191,6 @@ class ReaderAccessibilityService : AccessibilityService() {
         return if (bestD <= 40f * 40f) best else null
     }
 
-    // Button sits bottom right, above the navigation bar, away from the address bar
     private fun buttonParams() = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.WRAP_CONTENT,
@@ -216,6 +203,16 @@ class ReaderAccessibilityService : AccessibilityService() {
         x = 24
         y = 140
     }
+
+    private fun overlayParams() = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        PixelFormat.TRANSLUCENT
+    )
 
     private fun addToggle() {
         val tv = TextView(this)
@@ -238,31 +235,18 @@ class ReaderAccessibilityService : AccessibilityService() {
             removeOverlay()
             return
         }
+        snapshot()
         val ov = HighlightOverlay(this)
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-        wm.addView(ov, lp)
+        wm.addView(ov, overlayParams())
         overlay = ov
         label.text = "Done"
-        snapshot()
-        // Put the button back on top of the overlay so it stays tappable
-        handler.post { raiseButton() }
-        handler.postDelayed({ if (overlay != null) snapshot() }, 150)
-    }
-
-    private fun raiseButton() {
-        val btn = toggle ?: return
-        val lp = toggleLp ?: return
-        if (overlay == null) return
-        wm.removeView(btn)
-        wm.addView(btn, lp)
+        // Re-add the button above the overlay so it stays tappable
+        toggleLp?.let {
+            wm.removeView(label)
+            wm.addView(label, it)
+        }
+        // One refresh after the overlay settles, still without touching the page
+        handler.postDelayed({ if (overlay != null) snapshot() }, 200)
     }
 
     private fun removeOverlay() {
