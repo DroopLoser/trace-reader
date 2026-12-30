@@ -94,7 +94,7 @@ class HighlightRenderer(context: Context, private val settings: SettingsStore) {
                 paint.shader = null
                 for (i in 3 downTo 1) {
                     tmp.set(rect)
-                    tmp.inflate(glowStep * i, glowStep * i)
+                    tmp.inset(-glowStep * i, -glowStep * i)
                     paint.color = withAlpha(color, GLOW_ALPHA[i - 1])
                     val r = corner + glowStep * i
                     canvas.drawRoundRect(tmp, r, r, paint)
