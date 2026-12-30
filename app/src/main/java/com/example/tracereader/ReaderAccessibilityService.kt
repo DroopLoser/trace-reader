@@ -23,14 +23,14 @@ class ReaderAccessibilityService : AccessibilityService() {
     companion object {
         var instance: ReaderAccessibilityService? = null
         private const val SEG_MS = 20L
+        private const val SNAP_INTERVAL_MS = 150L
 
         val DEFAULT_APPS = setOf(
             "com.android.chrome",
             "com.whatsapp",
             "com.google.android.apps.docs",
             "com.adobe.reader",
-            "com.amazon.kindle",
-            "com.google.android.apps.nbu.files"
+            "com.amazon.kindle"
         )
     }
 
@@ -49,17 +49,19 @@ class ReaderAccessibilityService : AccessibilityService() {
     private var lastSnap = 0L
     private var maxWordHeight = 0f
     private var maxWordWidth = 0f
+    private val trailingSnap = Runnable { if (overlay != null) snapshot() }
 
-    // Gesture forwarding state. Strokes are chained: each segment continues the previous one,
-    // and the next segment is sent only after the previous one completes.
+    // Gesture forwarding state. Each stroke is chained to the previous one.
+    // "gen" changes on every new gesture, so late callbacks from an old gesture are ignored.
+    private var gen = 0
     private val pending = ArrayList<PointF>()
     private var anchorX = 0f
     private var anchorY = 0f
     private var prevStroke: GestureDescription.StrokeDescription? = null
-    private var lastWillContinue = false
     private var inFlight = false
     private var active = false
     private var ended = false
+    private var started = false
 
     override fun onServiceConnected() {
         instance = this
@@ -78,12 +80,16 @@ class ReaderAccessibilityService : AccessibilityService() {
             lastCheck = now
             refreshForeground()
         }
-        // While highlighting, keep the word map in step with scrolling.
-        // Reading positions never focuses or scrolls anything.
-        if (overlay != null && event?.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED &&
-            now - lastSnap >= 250) {
-            lastSnap = now
+        if (overlay == null || event == null) return
+        val type = event.eventType
+        if (type != AccessibilityEvent.TYPE_VIEW_SCROLLED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
+        // Throttle map updates while scrolling, and always do one final update afterwards
+        if (now - lastSnap >= SNAP_INTERVAL_MS) {
             snapshot()
+        } else {
+            handler.removeCallbacks(trailingSnap)
+            handler.postDelayed(trailingSnap, SNAP_INTERVAL_MS)
         }
     }
 
@@ -135,6 +141,7 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     // Reads word positions from the reading app's window. Never focuses or scrolls.
     fun snapshot() {
+        lastSnap = SystemClock.uptimeMillis()
         val list = windows ?: return
         val fresh = ArrayList<WordBox>()
         for (w in list) {
@@ -147,6 +154,7 @@ class ReaderAccessibilityService : AccessibilityService() {
             }
         }
         words = fresh
+        overlay?.invalidate()
     }
 
     private fun collect(node: AccessibilityNodeInfo, out: MutableList<WordBox>) {
@@ -215,6 +223,7 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     fun forwardStart(x: Float, y: Float) {
         finish()
+        gen++
         anchorX = x
         anchorY = y
         active = true
@@ -224,27 +233,34 @@ class ReaderAccessibilityService : AccessibilityService() {
     fun forwardMove(x: Float, y: Float) {
         if (!active || ended) return
         pending.add(PointF(x, y))
+        pump()
     }
 
     fun forwardEnd(x: Float, y: Float) {
         if (!active) return
         pending.add(PointF(x, y))
         ended = true
-        if (!inFlight) pump()
+        pump()
     }
 
     fun forwardCancel() {
         if (!active) return
         ended = true
-        if (!inFlight) pump()
+        pump()
     }
 
     private fun pump() {
         if (inFlight || !active) return
+        // Before the first stroke, send right away. After that, wait for new points or the end.
+        if (started && pending.isEmpty() && !ended) return
+
         val path = Path()
         path.moveTo(anchorX, anchorY)
-        for (p in pending) path.lineTo(p.x, p.y)
-        if (pending.isEmpty()) path.lineTo(anchorX + 0.5f, anchorY)
+        if (pending.isEmpty()) {
+            path.lineTo(anchorX + 0.5f, anchorY)
+        } else {
+            for (p in pending) path.lineTo(p.x, p.y)
+        }
         val last = if (pending.isEmpty()) PointF(anchorX, anchorY) else pending.last()
         pending.clear()
         anchorX = last.x
@@ -258,18 +274,21 @@ class ReaderAccessibilityService : AccessibilityService() {
             GestureDescription.StrokeDescription(path, 0, SEG_MS, willContinue)
         }
         prevStroke = stroke
-        lastWillContinue = willContinue
+        started = true
         inFlight = true
+        val myGen = gen
 
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(stroke).build(),
             object : GestureResultCallback() {
                 override fun onCompleted(g: GestureDescription?) {
+                    if (myGen != gen) return
                     inFlight = false
-                    if (!lastWillContinue) finish() else pump()
+                    if (!willContinue) finish() else pump()
                 }
 
                 override fun onCancelled(g: GestureDescription?) {
+                    if (myGen != gen) return
                     inFlight = false
                     finish()
                 }
@@ -285,6 +304,8 @@ class ReaderAccessibilityService : AccessibilityService() {
     private fun finish() {
         active = false
         ended = false
+        started = false
+        inFlight = false
         prevStroke = null
         pending.clear()
     }
@@ -304,15 +325,29 @@ class ReaderAccessibilityService : AccessibilityService() {
         y = 140
     }
 
-    private fun overlayParams() = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.MATCH_PARENT,
-        WindowManager.LayoutParams.MATCH_PARENT,
-        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-        PixelFormat.TRANSLUCENT
-    )
+    // Covers the screen minus the status bar and navigation bar, so those keep normal touches
+    private fun overlayParams(): WindowManager.LayoutParams {
+        val top = systemBarHeight("status_bar_height")
+        val bottom = systemBarHeight("navigation_bar_height")
+        val dm = resources.displayMetrics
+        return WindowManager.LayoutParams(
+            dm.widthPixels,
+            dm.heightPixels - top - bottom,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = top
+        }
+    }
+
+    private fun systemBarHeight(name: String): Int {
+        val id = resources.getIdentifier(name, "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+    }
 
     private fun addToggle() {
         val tv = TextView(this)
