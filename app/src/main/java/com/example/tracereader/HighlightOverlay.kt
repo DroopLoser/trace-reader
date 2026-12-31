@@ -8,12 +8,14 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 // Touch router for highlight mode. Single-finger drags highlight words.
-// Taps, long presses, pinches and vertical swipes are handed off to the service.
+// Taps, long presses, pinches and vertical scrolls are handed off to the service.
 class HighlightOverlay(private val service: ReaderAccessibilityService) : View(service) {
 
+    private val density = resources.displayMetrics.density
     private val slop = ViewConfiguration.get(service).scaledTouchSlop
     private val longPressMs = ViewConfiguration.getLongPressTimeout().toLong()
-    private val swipeMinPx = 48f * resources.displayMetrics.density
+    private val swipeMinPx = 28f * density
+    private val scrollStartPx = 32f * density
 
     private val loc = IntArray(2)
 
@@ -27,6 +29,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
     private var moved = false
     private var multiTouch = false
     private var longPressFired = false
+    private var scrollTriggered = false
 
     // Two-finger pinch state (screen coordinates)
     private var primaryId = MotionEvent.INVALID_POINTER_ID
@@ -42,6 +45,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
     private var p2LastX = 0f
     private var p2LastY = 0f
     private var pinchStartTime = 0L
+    private var pinchEndTime = 0L
     private var lastSampleTime = 0L
     private var pinchRecorded = false
 
@@ -73,7 +77,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
                 if (secondaryId == MotionEvent.INVALID_POINTER_ID) startPinch(e)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (longPressFired) return true
+                if (longPressFired || scrollTriggered) return true
                 if (multiTouch) {
                     if (pinchRecorded) samplePinch(e)
                     return true
@@ -84,7 +88,22 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
                     moved = true
                     removeCallbacks(longPressRunnable)
                 }
-                if (moved) highlightAt(e.rawX, e.rawY)
+                if (moved) {
+                    val dx = e.rawX - downRawX
+                    val dy = e.rawY - downRawY
+                    if (service.settings.replaySwipes &&
+                        abs(dy) >= scrollStartPx && abs(dy) > abs(dx) * 1.4f
+                    ) {
+                        // Vertical drag: start the page scroll right away
+                        scrollTriggered = true
+                        service.clearHighlight()
+                        val targetY = downRawY + dy * 3.5f
+                        val elapsed = (e.eventTime - downTime).coerceIn(100L, 220L)
+                        service.replaySwipe(downRawX, downRawY, downRawX, targetY, elapsed)
+                        return true
+                    }
+                    highlightAt(e.rawX, e.rawY)
+                }
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 if (pinchRecorded) {
@@ -94,12 +113,18 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPressRunnable)
+                if (scrollTriggered) {
+                    service.clearHighlight()
+                    resetGesture()
+                    return true
+                }
                 if (multiTouch) {
                     if (secondaryId != MotionEvent.INVALID_POINTER_ID && pinchTravel() > slop) {
+                        val end = if (pinchEndTime > pinchStartTime) pinchEndTime else e.eventTime
                         service.replayPinch(
                             Path(path1),
                             Path(path2),
-                            (e.eventTime - pinchStartTime).coerceIn(120L, 900L)
+                            (end - pinchStartTime).coerceIn(120L, 380L)
                         )
                     }
                 } else if (!longPressFired) {
@@ -119,7 +144,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
 
     // Called by the service after new word boxes arrive, so the held word stays highlighted
     fun rehighlightIfActive() {
-        if (touchDown && !multiTouch && !longPressFired) {
+        if (touchDown && !multiTouch && !longPressFired && !scrollTriggered) {
             highlightAt(lastRawX, lastRawY)
         }
     }
@@ -145,6 +170,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         path2.reset()
         path2.moveTo(p2.first, p2.second)
         pinchStartTime = e.eventTime
+        pinchEndTime = e.eventTime
         lastSampleTime = e.eventTime
         pinchRecorded = true
     }
@@ -160,6 +186,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         p2LastX = p2.first
         p2LastY = p2.second
         lastSampleTime = e.eventTime
+        pinchEndTime = e.eventTime
     }
 
     // Records the exact final positions while both pointers are still in the event
@@ -173,6 +200,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
             p1LastY = p1.second
             p2LastX = p2.first
             p2LastY = p2.second
+            pinchEndTime = e.eventTime
         }
     }
 
@@ -181,6 +209,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         hypot(p2LastX - p2StartX, p2LastY - p2StartY)
     )
 
+    // Fallback for a vertical drag that never triggered the early scroll
     private fun finishSingleTouch(e: MotionEvent) {
         if (!moved) {
             if (service.settings.replayTaps) service.performTap(downRawX, downRawY)
@@ -190,7 +219,13 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         val dy = e.rawY - downRawY
         val vertical = abs(dy) > abs(dx) && abs(dy) >= swipeMinPx
         if (vertical && service.settings.replaySwipes) {
-            service.replaySwipe(downRawX, downRawY, e.rawX, e.rawY, e.eventTime - downTime)
+            service.replaySwipe(
+                downRawX,
+                downRawY,
+                e.rawX,
+                e.rawY,
+                (e.eventTime - downTime).coerceIn(100L, 260L)
+            )
         }
     }
 
@@ -211,7 +246,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         service.showHighlight(hit.rect)
     }
 
-    // Converts a pointer to screen coordinates. Uses getX/getY, which work on API 26 for any pointer.
+    // Converts a pointer to screen coordinates. getX/getY work on API 26 for any pointer.
     private fun screenPoint(e: MotionEvent, pointerId: Int): Pair<Float, Float>? {
         val idx = e.findPointerIndex(pointerId)
         if (idx < 0) return null
@@ -224,6 +259,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         moved = false
         multiTouch = false
         longPressFired = false
+        scrollTriggered = false
         primaryId = MotionEvent.INVALID_POINTER_ID
         secondaryId = MotionEvent.INVALID_POINTER_ID
         pinchRecorded = false
