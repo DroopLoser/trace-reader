@@ -16,7 +16,6 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.abs
 
 data class WordBox(val rect: RectF, val word: String)
 
@@ -28,9 +27,20 @@ class WordSnapshotter(
     companion object {
         private const val TAG = "TraceWordSnap"
         private const val DEBUG_LOG = false
-        private const val CHUNK = 400
+        private const val CHUNK = 160
+        private const val MAX_IPC_CALLS = 25
+        private const val SCAN_BUDGET_NANOS = 400_000_000L
         private val wordRegex = Regex("[\\p{L}\\p{M}\\p{N}\\p{Cf}]+(?:['’\\-][\\p{L}\\p{M}\\p{N}\\p{Cf}]+)*")
         private val formatCharsRegex = Regex("\\p{Cf}+")
+    }
+
+    // Limits how much work one scan may do. Once spent, nodes fall back to estimated boxes.
+    private class ScanBudget(private val deadlineNanos: Long) {
+        var ipcCalls = 0
+        var incomplete = false
+
+        fun exhausted(): Boolean =
+            ipcCalls >= MAX_IPC_CALLS || System.nanoTime() > deadlineNanos
     }
 
     private val maxWordHeight = 96f * density
@@ -51,8 +61,8 @@ class WordSnapshotter(
     private var pendingPkg: String? = null
     private var pendingClip: RectF? = null
 
-    // Only one scan runs at a time. Requests that arrive during a scan replace the queued request,
-    // and the latest one runs as soon as the current scan finishes.
+    // Only one scan runs at a time. A request that arrives during a scan replaces the queued one,
+    // and the latest request runs as soon as the current scan finishes.
     fun refreshAsync(pkg: String, clip: RectF) {
         synchronized(lock) {
             if (scanRunning) {
@@ -128,12 +138,13 @@ class WordSnapshotter(
     private fun scan(pkg: String, clip: RectF, epoch: Int): List<WordBox> {
         val out = ArrayList<WordBox>()
         val windows = service.windows ?: return out
+        val budget = ScanBudget(System.nanoTime() + SCAN_BUDGET_NANOS)
         for (w in windows) {
             try {
                 if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                 val root = w.root ?: continue
                 try {
-                    if (root.packageName?.toString() == pkg) collect(root, clip, out, epoch)
+                    if (root.packageName?.toString() == pkg) collect(root, clip, out, epoch, budget)
                 } finally {
                     root.recycleCompat()
                 }
@@ -148,7 +159,8 @@ class WordSnapshotter(
         node: AccessibilityNodeInfo,
         clip: RectF,
         out: MutableList<WordBox>,
-        epoch: Int
+        epoch: Int,
+        budget: ScanBudget
     ) {
         if (epoch != clearEpoch.get() || !node.isVisibleToUser) return
 
@@ -170,16 +182,16 @@ class WordSnapshotter(
             null
         }
 
-        val exact = if (str != null) exactWordBoxes(node, str, childClip) else null
+        val exact = if (str != null) exactWordBoxes(node, str, childClip, budget) else null
         if (exact != null && exact.isNotEmpty()) {
             out.addAll(exact)
-            visitChildren(node, childClip, out, epoch)
+            visitChildren(node, childClip, out, epoch, budget)
             return
         }
 
-        // No usable exact data: use children if they produce anything, otherwise estimate from this node
+        // No usable exact data: keep what the children produce, otherwise estimate from this node
         val before = out.size
-        visitChildren(node, childClip, out, epoch)
+        visitChildren(node, childClip, out, epoch, budget)
         if (str != null && out.size == before) {
             out.addAll(estimateWordBoxes(str, nodeRect, childClip))
         }
@@ -197,24 +209,32 @@ class WordSnapshotter(
         node: AccessibilityNodeInfo,
         clip: RectF,
         out: MutableList<WordBox>,
-        epoch: Int
+        epoch: Int,
+        budget: ScanBudget
     ) {
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             try {
-                collect(child, clip, out, epoch)
+                collect(child, clip, out, epoch, budget)
             } finally {
                 child.recycleCompat()
             }
         }
     }
 
-    // Exact per-character boxes from the app. Returns null when the data is missing or unusable.
-    private fun exactWordBoxes(node: AccessibilityNodeInfo, text: String, clip: RectF): List<WordBox>? {
+    // Exact per-character boxes from the app. Returns null when the data is missing, unusable, or over budget.
+    private fun exactWordBoxes(
+        node: AccessibilityNodeInfo,
+        text: String,
+        clip: RectF,
+        budget: ScanBudget
+    ): List<WordBox>? {
         if (!node.availableExtraData.contains(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY)) {
             return null
         }
-        val rects = charBounds(node, text)
+        if (budget.exhausted()) return null
+        val rects = charBounds(node, text, budget)
+        if (budget.incomplete) return null
         if (!hasValidCharRects(rects)) return null
 
         val matches = ArrayList<WordBox>()
@@ -229,15 +249,17 @@ class WordSnapshotter(
         return matches
     }
 
-    // Requests character bounds in whitespace-aligned chunks. A failed chunk leaves its characters null.
+    // Requests character bounds in whitespace-aligned chunks. Stops at the first failed chunk.
     @Suppress("DEPRECATION")
-    private fun charBounds(node: AccessibilityNodeInfo, text: String): Array<RectF?> {
+    private fun charBounds(node: AccessibilityNodeInfo, text: String, budget: ScanBudget): Array<RectF?> {
         val length = text.length
         val rects = arrayOfNulls<RectF>(length)
         var start = 0
-        var anySuccess = false
-        var consecutiveFailures = 0
         while (start < length) {
+            if (budget.exhausted()) {
+                budget.incomplete = true
+                break
+            }
             var end = minOf(start + CHUNK, length)
             if (end < length) {
                 var back = end
@@ -248,6 +270,7 @@ class WordSnapshotter(
                 putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, start)
                 putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, end - start)
             }
+            budget.ipcCalls++
             val raw = if (node.refreshWithExtraData(
                     AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY,
                     args
@@ -258,15 +281,11 @@ class WordSnapshotter(
                 null
             }
             if (raw == null) {
-                consecutiveFailures++
-                // Give up only when the node never supports character locations
-                if (consecutiveFailures >= 3 && !anySuccess) break
-            } else {
-                anySuccess = true
-                consecutiveFailures = 0
-                for (i in 0 until minOf(end - start, raw.size)) {
-                    rects[start + i] = raw[i] as? RectF
-                }
+                budget.incomplete = true
+                break
+            }
+            for (i in 0 until minOf(end - start, raw.size)) {
+                rects[start + i] = raw[i] as? RectF
             }
             start = end
         }
@@ -347,6 +366,7 @@ class WordSnapshotter(
         return r.width() <= maxWidth
     }
 
+    // Removes invisible format characters (soft hyphens, zero-width spaces) from the stored word only
     private fun cleanWord(raw: String): String = raw.replace(formatCharsRegex, "")
 
     // Fallback for text nodes that expose no character bounds (WhatsApp bubbles and similar)
