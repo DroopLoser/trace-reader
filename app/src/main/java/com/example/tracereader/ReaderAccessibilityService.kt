@@ -27,14 +27,14 @@ import kotlin.math.hypot
 class ReaderAccessibilityService : AccessibilityService() {
 
     companion object {
-        const val REFRESH_DEBOUNCE_MS = 280L
-        const val REFRESH_MAX_WAIT_MS = 750L
-        const val MIN_SCAN_INTERVAL_MS = 450L
-        const val SWIPE_EARLY_REFRESH_MS = 350L
-        const val SWIPE_SETTLE_REFRESH_MS = 1100L
-        const val EXIT_GRACE_MS = 400L
-        const val ZOOM_IDLE_RESUME_MS = 2000L
-        const val ZOOM_MAX_PAUSE_MS = 6000L
+        const val REFRESH_DEBOUNCE_MS = 180L
+        const val REFRESH_MAX_WAIT_MS = 500L
+        const val MIN_SCAN_INTERVAL_MS = 280L
+        const val SWIPE_EARLY_REFRESH_MS = 120L
+        const val SWIPE_SETTLE_REFRESH_MS = 550L
+        const val EXIT_GRACE_MS = 900L
+        const val ZOOM_IDLE_RESUME_MS = 1000L
+        const val ZOOM_MAX_PAUSE_MS = 3500L
         const val LONG_PRESS_IDLE_RESUME_MS = 3500L
         const val LONG_PRESS_MAX_PAUSE_MS = 8000L
     }
@@ -66,6 +66,12 @@ class ReaderAccessibilityService : AccessibilityService() {
     private var pauseStartAt = 0L
     private var pauseIdleDelayMs = ZOOM_IDLE_RESUME_MS
     private var pauseMaxCapMs = ZOOM_MAX_PAUSE_MS
+
+    // Silent zoom: touches pass through to the app, the button stays "Done"
+    private var silentZoomPaused = false
+
+    // Height of the on-screen keyboard that overlaps the bottom of the reading area
+    private var imeBottomInset = 0
 
     private var firstPendingRefreshAt = 0L
     private var lastScanStartAt = 0L
@@ -103,17 +109,17 @@ class ReaderAccessibilityService : AccessibilityService() {
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 refreshForeground()
-                if (mode == Mode.ACTIVE) scheduleRefresh(250L)
+                if (mode == Mode.ACTIVE) scheduleRefresh(150L)
             }
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> refreshForeground()
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 if (mode == Mode.ACTIVE) scheduleRefresh(REFRESH_DEBOUNCE_MS)
-                if (mode == Mode.PAUSED) extendAutoResume()
+                if (mode == Mode.PAUSED || silentZoomPaused) extendAutoResume()
                 throttledRefresh()
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (mode == Mode.ACTIVE) scheduleRefresh(REFRESH_DEBOUNCE_MS)
-                if (mode == Mode.PAUSED) extendAutoResume()
+                if (mode == Mode.PAUSED || silentZoomPaused) extendAutoResume()
                 throttledRefresh()
             }
         }
@@ -207,13 +213,16 @@ class ReaderAccessibilityService : AccessibilityService() {
     }
 
     fun replaySwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        val s = screenSize()
+        val maxX = s.x.toFloat()
+        val maxY = s.y.toFloat()
         val p = Path().apply {
-            moveTo(x1, y1)
-            lineTo(x2, y2)
+            moveTo(x1.coerceIn(0f, maxX), y1.coerceIn(0f, maxY))
+            lineTo(x2.coerceIn(0f, maxX), y2.coerceIn(0f, maxY))
         }
         dispatchReplay(
             listOf(p),
-            durationMs.coerceIn(120L, 900L),
+            durationMs.coerceIn(100L, 260L),
             SWIPE_EARLY_REFRESH_MS,
             scheduleSettle = true
         )
@@ -222,7 +231,7 @@ class ReaderAccessibilityService : AccessibilityService() {
     fun replayPinch(path1: Path, path2: Path, durationMs: Long) {
         dispatchReplay(
             listOf(path1, path2),
-            durationMs.coerceIn(120L, 900L),
+            durationMs.coerceIn(120L, 380L),
             0L,
             pauseAfter = PauseReason.ZOOM
         )
@@ -269,9 +278,9 @@ class ReaderAccessibilityService : AccessibilityService() {
 
         val ov = touchOverlay
         if (ov != null) {
-            ov.postOnAnimation { handler.postDelayed(launch, 64L) }
+            ov.postOnAnimation { handler.postDelayed(launch, 16L) }
         } else {
-            handler.postDelayed(launch, 96L)
+            handler.postDelayed(launch, 16L)
         }
     }
 
@@ -281,14 +290,20 @@ class ReaderAccessibilityService : AccessibilityService() {
         replayWatchdog?.let { handler.removeCallbacks(it) }
         replayWatchdog = null
 
-        if (pauseAfter != null) {
-            if (mode == Mode.ACTIVE) pauseFor(pauseAfter)
+        if (pauseAfter == PauseReason.ZOOM) {
+            enterSilentZoomPassThrough()
+            return
+        }
+        if (pauseAfter == PauseReason.LONG_PRESS) {
+            if (mode == Mode.ACTIVE) pauseFor(PauseReason.LONG_PRESS)
             return
         }
         if (mode != Mode.ACTIVE) return
 
-        // Small delay so the overlay does not catch the tail of the gesture
-        handler.postDelayed({ if (mode == Mode.ACTIVE) setOverlayTouchable(true) }, 48L)
+        // Re-enable touches quickly so the overlay does not catch the tail of the gesture
+        handler.postDelayed({
+            if (mode == Mode.ACTIVE && !silentZoomPaused) setOverlayTouchable(true)
+        }, 16L)
         if (refreshAfterMs > 0L) scheduleRefresh(refreshAfterMs)
         if (scheduleSettle) {
             handler.removeCallbacks(settleRunnable)
@@ -316,12 +331,13 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     private fun setMode(next: Mode) {
         mode = next
+        silentZoomPaused = false
         handler.removeCallbacks(autoResumeRunnable)
         when (next) {
             Mode.OFF -> {
+                // Keep cached words so the next "Highlight" press in the same app is instant
                 cancelPendingWork()
                 removeOverlay()
-                snapshotter.clear()
                 button.text = "Highlight"
                 pauseReason = null
             }
@@ -349,20 +365,29 @@ class ReaderAccessibilityService : AccessibilityService() {
     private fun pauseFor(reason: PauseReason) {
         pauseReason = reason
         pauseStartAt = SystemClock.uptimeMillis()
-        if (reason == PauseReason.ZOOM) {
-            pauseIdleDelayMs = ZOOM_IDLE_RESUME_MS
-            pauseMaxCapMs = ZOOM_MAX_PAUSE_MS
-        } else {
-            pauseIdleDelayMs = LONG_PRESS_IDLE_RESUME_MS
-            pauseMaxCapMs = LONG_PRESS_MAX_PAUSE_MS
-        }
+        pauseIdleDelayMs = LONG_PRESS_IDLE_RESUME_MS
+        pauseMaxCapMs = LONG_PRESS_MAX_PAUSE_MS
         setMode(Mode.PAUSED)
         handler.postDelayed(autoResumeRunnable, pauseIdleDelayMs)
     }
 
-    // Scrolling or content changes while paused push the resume time back, but never past the cap
+    // Zoom without a visible pause: the overlay lets touches through, the button stays "Done"
+    private fun enterSilentZoomPassThrough() {
+        if (mode != Mode.ACTIVE) return
+        silentZoomPaused = true
+        pauseReason = PauseReason.ZOOM
+        pauseStartAt = SystemClock.uptimeMillis()
+        pauseIdleDelayMs = ZOOM_IDLE_RESUME_MS
+        pauseMaxCapMs = ZOOM_MAX_PAUSE_MS
+        clearHighlight()
+        setOverlayTouchable(false)
+        handler.removeCallbacks(autoResumeRunnable)
+        handler.postDelayed(autoResumeRunnable, pauseIdleDelayMs)
+    }
+
+    // Scrolling or content changes while paused push the resume time back, up to the cap
     private fun extendAutoResume() {
-        if (mode != Mode.PAUSED) return
+        if (mode != Mode.PAUSED && !silentZoomPaused) return
         val remaining = pauseStartAt + pauseMaxCapMs - SystemClock.uptimeMillis()
         if (remaining <= 0L) return
         handler.removeCallbacks(autoResumeRunnable)
@@ -370,12 +395,20 @@ class ReaderAccessibilityService : AccessibilityService() {
     }
 
     private fun onAutoResumeTick() {
-        if (mode != Mode.PAUSED) return
         if (gestureInFlight) {
-            handler.postDelayed(autoResumeRunnable, 500L)
+            handler.postDelayed(autoResumeRunnable, 250L)
             return
         }
-        setMode(Mode.ACTIVE)
+        if (silentZoomPaused) {
+            silentZoomPaused = false
+            pauseReason = null
+            if (mode == Mode.ACTIVE) {
+                setOverlayTouchable(true)
+                snapshot()
+            }
+            return
+        }
+        if (mode == Mode.PAUSED) setMode(Mode.ACTIVE)
     }
 
     // ---- Foreground and system-panel detection ----
@@ -384,7 +417,15 @@ class ReaderAccessibilityService : AccessibilityService() {
         val list = windows ?: return
         val blocked = list.any { isBlockingSystemWindow(it) }
         val pkg = if (blocked) null else frontmostAppPackage(list)
+        val ime = computeImeInset(list)
         list.forEach { it.recycleCompat() }
+
+        if (ime != imeBottomInset) {
+            imeBottomInset = ime
+            drawView?.let { safeUpdate(it, drawOverlayParams()) }
+            touchOverlay?.let { safeUpdate(it, touchOverlayParams()) }
+            if (mode == Mode.ACTIVE) scheduleRefresh(REFRESH_DEBOUNCE_MS)
+        }
 
         if (!blocked && pkg != null && pkg in settings.readingApps) {
             cancelPendingExit()
@@ -392,7 +433,7 @@ class ReaderAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Nothing found and nothing blocking: this may be a brief window swap while scrolling.
+        // Nothing found and nothing blocking: may be a brief window swap while scrolling.
         // Wait once before leaving highlight mode.
         if (pkg == null && !blocked && allowGrace && mode == Mode.ACTIVE) {
             if (pendingExitRunnable == null) {
@@ -406,7 +447,7 @@ class ReaderAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Confirmed exit: system panel, keyboard, or a different app
+        // Confirmed exit: system panel, or a different app
         cancelPendingExit()
         leaveReading()
     }
@@ -419,26 +460,45 @@ class ReaderAccessibilityService : AccessibilityService() {
     private fun applyForeground(pkg: String) {
         if (pkg != foregroundPkg) {
             foregroundPkg = pkg
+            snapshotter.clear()
             if (mode != Mode.OFF) setMode(Mode.OFF)
+            setButtonVisible(true)
+            // Pre-warm the word map so the first "Highlight" press is instant
+            snapshot()
+            return
         }
         setButtonVisible(true)
     }
 
     private fun leaveReading() {
         foregroundPkg = null
+        snapshotter.clear()
         if (mode != Mode.OFF) setMode(Mode.OFF)
         setButtonVisible(false)
     }
 
-    // Notification shade, Quick Settings, brightness panel (large system windows) and keyboard
+    // Notification shade, Quick Settings, brightness panel (large system windows)
     private fun isBlockingSystemWindow(w: AccessibilityWindowInfo): Boolean {
-        if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return true
         if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM) return false
         val r = Rect()
         w.getBoundsInScreen(r)
         val s = screenSize()
         val area = r.width().toDouble() * r.height().toDouble()
         return area >= 0.25 * s.x.toDouble() * s.y.toDouble()
+    }
+
+    // Height of the keyboard covering the bottom of the screen, or 0 when hidden
+    private fun computeImeInset(list: List<AccessibilityWindowInfo>): Int {
+        val s = screenSize()
+        for (w in list) {
+            if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val r = Rect()
+            w.getBoundsInScreen(r)
+            if (r.height() >= s.y * 0.12f && r.top < s.y && r.bottom > 0) {
+                return (s.y - r.top).coerceIn(0, s.y)
+            }
+        }
+        return 0
     }
 
     private fun frontmostAppPackage(list: List<AccessibilityWindowInfo>): String? {
@@ -461,10 +521,15 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     // ---- Snapshots and refresh scheduling ----
 
+    // Area where words are read and drawn: below the status bar, above the nav bar and keyboard
     private fun readingBounds(): Rect {
         val s = screenSize()
         val bars = systemBarRect()
-        return Rect(bars.left, bars.top, s.x - bars.right, s.y - bars.bottom)
+        val top = bars.top
+        val left = bars.left
+        val right = (s.x - bars.right).coerceAtLeast(left + 1)
+        val bottom = (s.y - maxOf(bars.bottom, imeBottomInset)).coerceAtLeast(top + 1)
+        return Rect(left, top, right, bottom)
     }
 
     private fun snapshot() {
@@ -482,7 +547,7 @@ class ReaderAccessibilityService : AccessibilityService() {
     }
 
     private fun runScheduledSnapshot() {
-        if (mode != Mode.ACTIVE) {
+        if (mode != Mode.ACTIVE || silentZoomPaused) {
             firstPendingRefreshAt = 0L
             return
         }
@@ -618,8 +683,8 @@ class ReaderAccessibilityService : AccessibilityService() {
     private fun drawOverlayParams(): WindowManager.LayoutParams {
         val r = readingBounds()
         return WindowManager.LayoutParams(
-            r.width(),
-            r.height(),
+            r.width().coerceAtLeast(1),
+            r.height().coerceAtLeast(1),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -632,19 +697,18 @@ class ReaderAccessibilityService : AccessibilityService() {
         }
     }
 
-    // Inset from the screen edges so gesture-back and edge controls are not swallowed
+    // Same area as the drawing layer, inset from the screen edges so gesture-back is not swallowed
     private fun touchOverlayParams(): WindowManager.LayoutParams {
+        val r = readingBounds()
         val s = screenSize()
         val bars = systemBarRect()
         val gestures = gestureRect()
         val edge = dp(20f).toInt()
         val left = maxOf(bars.left, gestures.left, edge)
         val right = maxOf(bars.right, gestures.right, edge)
-        val top = bars.top
-        val bottom = bars.bottom
         return WindowManager.LayoutParams(
-            s.x - left - right,
-            s.y - top - bottom,
+            (s.x - left - right).coerceAtLeast(1),
+            r.height().coerceAtLeast(1),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -652,7 +716,7 @@ class ReaderAccessibilityService : AccessibilityService() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = left
-            y = top
+            y = r.top
         }
     }
 
