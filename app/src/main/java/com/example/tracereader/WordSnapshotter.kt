@@ -28,13 +28,14 @@ class WordSnapshotter(
     companion object {
         private const val TAG = "TraceWordSnap"
         private const val DEBUG_LOG = false
-        private const val CHUNK = 160
-        private val wordRegex = Regex("[\\p{L}\\p{M}\\p{N}]+(?:['’-][\\p{L}\\p{M}\\p{N}]+)*")
+        private const val CHUNK = 400
+        private val wordRegex = Regex("[\\p{L}\\p{M}\\p{N}\\p{Cf}]+(?:['’\\-][\\p{L}\\p{M}\\p{N}\\p{Cf}]+)*")
+        private val formatCharsRegex = Regex("\\p{Cf}+")
     }
 
-    private val maxWordHeight = 72f * density
+    private val maxWordHeight = 96f * density
     private val edgeTolerancePx = 8f * density
-    private val singleLineMaxHeight = 44f * density
+    private val singleLineMaxHeight = 56f * density
 
     @Volatile
     var words: List<WordBox> = emptyList()
@@ -42,32 +43,64 @@ class WordSnapshotter(
 
     var onUpdated: (() -> Unit)? = null
 
-    private class CharBounds(val rects: Array<RectF?>, val failedFrom: Int)
-
     private val executor = Executors.newSingleThreadExecutor()
-    private val generation = AtomicInteger(0)
     private val main = Handler(Looper.getMainLooper())
+    private val clearEpoch = AtomicInteger(0)
+    private val lock = Any()
+    private var scanRunning = false
+    private var pendingPkg: String? = null
+    private var pendingClip: RectF? = null
 
-    // Scans off the main thread. A newer request makes older results get discarded.
+    // Only one scan runs at a time. Requests that arrive during a scan replace the queued request,
+    // and the latest one runs as soon as the current scan finishes.
     fun refreshAsync(pkg: String, clip: RectF) {
-        val gen = generation.incrementAndGet()
-        executor.execute {
+        synchronized(lock) {
+            if (scanRunning) {
+                pendingPkg = pkg
+                pendingClip = RectF(clip)
+                return
+            }
+            scanRunning = true
+        }
+        val clipCopy = RectF(clip)
+        executor.execute { runScans(pkg, clipCopy) }
+    }
+
+    private fun runScans(firstPkg: String, firstClip: RectF) {
+        var pkg = firstPkg
+        var clip = firstClip
+        while (true) {
+            val epoch = clearEpoch.get()
             val fresh = try {
-                scan(pkg, clip, gen)
+                scan(pkg, clip, epoch)
             } catch (e: RuntimeException) {
                 null
             }
-            if (fresh != null && gen == generation.get()) {
+            if (fresh != null && epoch == clearEpoch.get()) {
                 words = fresh
-                main.post {
-                    if (gen == generation.get()) onUpdated?.invoke()
+                main.post { onUpdated?.invoke() }
+            }
+            synchronized(lock) {
+                val nextPkg = pendingPkg
+                val nextClip = pendingClip
+                pendingPkg = null
+                pendingClip = null
+                if (nextPkg == null || nextClip == null) {
+                    scanRunning = false
+                    return
                 }
+                pkg = nextPkg
+                clip = nextClip
             }
         }
     }
 
     fun clear() {
-        generation.incrementAndGet()
+        clearEpoch.incrementAndGet()
+        synchronized(lock) {
+            pendingPkg = null
+            pendingClip = null
+        }
         words = emptyList()
     }
 
@@ -92,7 +125,7 @@ class WordSnapshotter(
         return if (bestD <= radius * radius) best else null
     }
 
-    private fun scan(pkg: String, clip: RectF, gen: Int): List<WordBox> {
+    private fun scan(pkg: String, clip: RectF, epoch: Int): List<WordBox> {
         val out = ArrayList<WordBox>()
         val windows = service.windows ?: return out
         for (w in windows) {
@@ -100,7 +133,7 @@ class WordSnapshotter(
                 if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                 val root = w.root ?: continue
                 try {
-                    if (root.packageName?.toString() == pkg) collect(root, clip, out, gen)
+                    if (root.packageName?.toString() == pkg) collect(root, clip, out, epoch)
                 } finally {
                     root.recycleCompat()
                 }
@@ -115,9 +148,9 @@ class WordSnapshotter(
         node: AccessibilityNodeInfo,
         clip: RectF,
         out: MutableList<WordBox>,
-        gen: Int
+        epoch: Int
     ) {
-        if (gen != generation.get() || !node.isVisibleToUser) return
+        if (epoch != clearEpoch.get() || !node.isVisibleToUser) return
 
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
@@ -131,27 +164,45 @@ class WordSnapshotter(
         }
 
         val text = node.text
-        if (!text.isNullOrEmpty() && RectF.intersects(nodeRect, childClip)) {
-            val str = text.toString()
-            val exact = exactWordBoxes(node, str, childClip)
-            if (exact != null) {
-                out.addAll(exact)
-            } else if (node.childCount == 0) {
-                out.addAll(estimateWordBoxes(str, nodeRect, childClip))
-            }
-            if (DEBUG_LOG && node.packageName?.toString() == "com.whatsapp") {
-                Log.d(
-                    TAG,
-                    "class=${node.className} len=${str.length} exact=${exact?.size} " +
-                        "children=${node.childCount} bounds=$nodeRect"
-                )
-            }
+        val str: String? = if (!text.isNullOrBlank() && RectF.intersects(nodeRect, childClip)) {
+            text.toString()
+        } else {
+            null
         }
 
+        val exact = if (str != null) exactWordBoxes(node, str, childClip) else null
+        if (exact != null && exact.isNotEmpty()) {
+            out.addAll(exact)
+            visitChildren(node, childClip, out, epoch)
+            return
+        }
+
+        // No usable exact data: use children if they produce anything, otherwise estimate from this node
+        val before = out.size
+        visitChildren(node, childClip, out, epoch)
+        if (str != null && out.size == before) {
+            out.addAll(estimateWordBoxes(str, nodeRect, childClip))
+        }
+
+        if (DEBUG_LOG && node.packageName?.toString() == "com.whatsapp" && str != null) {
+            Log.d(
+                TAG,
+                "class=${node.className} len=${str.length} exact=${exact?.size} " +
+                    "children=${node.childCount} bounds=$nodeRect"
+            )
+        }
+    }
+
+    private fun visitChildren(
+        node: AccessibilityNodeInfo,
+        clip: RectF,
+        out: MutableList<WordBox>,
+        epoch: Int
+    ) {
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             try {
-                collect(child, childClip, out, gen)
+                collect(child, clip, out, epoch)
             } finally {
                 child.recycleCompat()
             }
@@ -163,27 +214,29 @@ class WordSnapshotter(
         if (!node.availableExtraData.contains(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY)) {
             return null
         }
-        val bounds = charBounds(node, text)
-        if (!hasValidCharRects(bounds.rects)) return null
+        val rects = charBounds(node, text)
+        if (!hasValidCharRects(rects)) return null
 
         val matches = ArrayList<WordBox>()
         for (m in wordRegex.findAll(text)) {
-            if (m.range.last >= bounds.failedFrom) continue
-            val r = unionLine(bounds.rects, m.range.first, m.range.last, clip) ?: continue
+            val word = cleanWord(m.value)
+            if (word.isEmpty()) continue
+            val r = unionLine(rects, m.range.first, m.range.last, clip) ?: continue
             if (!RectF.intersects(r, clip)) continue
-            if (isWordSized(r, m.value)) matches.add(WordBox(r, m.value))
+            if (isWordSized(r, word)) matches.add(WordBox(r, word))
         }
         if (hasDuplicateBoxes(matches)) return null
         return matches
     }
 
-    // Requests character bounds in whitespace-aligned chunks, so words are never split across calls
+    // Requests character bounds in whitespace-aligned chunks. A failed chunk leaves its characters null.
     @Suppress("DEPRECATION")
-    private fun charBounds(node: AccessibilityNodeInfo, text: String): CharBounds {
+    private fun charBounds(node: AccessibilityNodeInfo, text: String): Array<RectF?> {
         val length = text.length
         val rects = arrayOfNulls<RectF>(length)
-        var failedFrom = length
         var start = 0
+        var anySuccess = false
+        var consecutiveFailures = 0
         while (start < length) {
             var end = minOf(start + CHUNK, length)
             if (end < length) {
@@ -205,15 +258,19 @@ class WordSnapshotter(
                 null
             }
             if (raw == null) {
-                failedFrom = start
-                break
-            }
-            for (i in 0 until minOf(end - start, raw.size)) {
-                rects[start + i] = raw[i] as? RectF
+                consecutiveFailures++
+                // Give up only when the node never supports character locations
+                if (consecutiveFailures >= 3 && !anySuccess) break
+            } else {
+                anySuccess = true
+                consecutiveFailures = 0
+                for (i in 0 until minOf(end - start, raw.size)) {
+                    rects[start + i] = raw[i] as? RectF
+                }
             }
             start = end
         }
-        return CharBounds(rects, failedFrom)
+        return rects
     }
 
     // Rejects data where most characters come back as whole-line or whole-node rectangles
@@ -228,55 +285,57 @@ class WordSnapshotter(
         return nonNull > 0 && wide * 2 < nonNull
     }
 
-    // Two different words with almost the same box means the app returned line-level data
+    // Two different words with almost the same box means the app returned line-level data. O(n).
     private fun hasDuplicateBoxes(boxes: List<WordBox>): Boolean {
-        val n = minOf(boxes.size, 200)
-        for (i in 0 until n) {
-            for (j in i + 1 until n) {
-                val a = boxes[i]
-                val b = boxes[j]
-                if (a.word == b.word) continue
-                if (abs(a.rect.left - b.rect.left) <= 2f &&
-                    abs(a.rect.right - b.rect.right) <= 2f &&
-                    abs(a.rect.centerY() - b.rect.centerY()) <= 2f
-                ) {
-                    return true
-                }
+        val seen = HashMap<String, String>(boxes.size * 2 + 1)
+        for (b in boxes) {
+            val key = "${(b.rect.left / 4f).toInt()},${(b.rect.right / 4f).toInt()}," +
+                "${(b.rect.centerY() / 4f).toInt()}"
+            val prev = seen[key]
+            if (prev == null) {
+                seen[key] = b.word
+            } else if (prev != b.word) {
+                return true
             }
         }
         return false
     }
 
-    // Unions the character rects of one word on its own line, skipping characters that wrapped
+    private fun usable(r: RectF?): Boolean = r != null && r.width() > 0f && r.height() > 0f
+
+    // Unions the character rects of one word on its own line
     private fun unionLine(rects: Array<RectF?>, from: Int, to: Int, clip: RectF): RectF? {
         val count = to - from + 1
-        val valid = ArrayList<RectF>(count)
+        val chars = ArrayList<RectF>(count)
         for (i in from..to) {
-            rects.getOrNull(i)?.let { valid.add(it) }
+            val r = rects.getOrNull(i)
+            if (usable(r)) chars.add(r!!)
         }
-        if (valid.isEmpty()) return null
-        val coverage = valid.size.toFloat() / count
-        if (valid.size < count && (count <= 3 || coverage < 0.75f)) return null
+        if (chars.isEmpty()) return null
+        if (count <= 4) {
+            if (chars.size < count) return null
+        } else if (chars.size.toFloat() / count < 0.90f) {
+            return null
+        }
 
-        val medianY = valid.map { it.centerY() }.sorted()[valid.size / 2]
-        val medianH = valid.map { it.height() }.sorted()[valid.size / 2]
+        val tops = chars.map { it.top }.sorted()
+        val bottoms = chars.map { it.bottom }.sorted()
+        val medianTop = tops[tops.size / 2]
+        val medianBottom = bottoms[bottoms.size / 2]
 
         var out: RectF? = null
-        for (c in valid) {
-            if (abs(c.centerY() - medianY) > medianH * 0.55f) continue
+        for (c in chars) {
+            // Keep characters whose vertical extent overlaps the common line band
+            if (minOf(c.bottom, medianBottom) <= maxOf(c.top, medianTop)) continue
             val acc = out
             if (acc == null) out = RectF(c) else acc.union(c)
         }
         val box = out ?: return null
 
-        // A missing edge character is only acceptable when the word is cut off by the clip
-        val edgeMissing = rects.getOrNull(from) == null || rects.getOrNull(to) == null
-        if (edgeMissing &&
-            box.left > clip.left + edgeTolerancePx &&
-            box.right < clip.right - edgeTolerancePx
-        ) {
-            return null
-        }
+        val leftMissing = !usable(rects.getOrNull(from))
+        val rightMissing = !usable(rects.getOrNull(to))
+        if (leftMissing && box.left > clip.left + edgeTolerancePx) return null
+        if (rightMissing && box.right < clip.right - edgeTolerancePx) return null
         return box
     }
 
@@ -288,7 +347,9 @@ class WordSnapshotter(
         return r.width() <= maxWidth
     }
 
-    // Fallback for leaf text nodes that expose no character bounds (WhatsApp bubbles)
+    private fun cleanWord(raw: String): String = raw.replace(formatCharsRegex, "")
+
+    // Fallback for text nodes that expose no character bounds (WhatsApp bubbles and similar)
     private fun estimateWordBoxes(text: String, rect: RectF, clip: RectF): List<WordBox> {
         val raw: List<WordBox> = when {
             text.contains('\n') -> splitLinesBoxes(text, rect)
@@ -308,15 +369,25 @@ class WordSnapshotter(
         return out
     }
 
+    // Uses real text widths, so narrow and wide letters get correct spacing
     private fun proportionalBoxes(line: String, rect: RectF, top: Float, height: Float): List<WordBox> {
-        val len = line.length.toFloat()
-        if (len == 0f) return emptyList()
+        if (line.isEmpty()) return emptyList()
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.DEFAULT
+            textSize = height * 0.8f
+        }
+        val total = paint.measureText(line)
+        if (total <= 0f) return emptyList()
         val width = rect.width()
-        return wordRegex.findAll(line).map { m ->
-            val l = rect.left + width * (m.range.first / len)
-            val r = rect.left + width * ((m.range.last + 1) / len)
-            WordBox(RectF(l, top, r, top + height), m.value)
-        }.toList()
+        val out = ArrayList<WordBox>()
+        for (m in wordRegex.findAll(line)) {
+            val word = cleanWord(m.value)
+            if (word.isEmpty()) continue
+            val l = rect.left + width * (paint.measureText(line, 0, m.range.first) / total)
+            val r = rect.left + width * (paint.measureText(line, 0, m.range.last + 1) / total)
+            out.add(WordBox(RectF(l, top, r, top + height), word))
+        }
+        return out
     }
 
     // Wrapped text: find the text size whose layout height best matches the node, then measure words
@@ -325,13 +396,15 @@ class WordSnapshotter(
         val target = rect.height()
         var lo = 8f * density
         var hi = 40f * density
-        repeat(10) {
+        repeat(12) {
             val mid = (lo + hi) / 2f
             if (buildLayout(text, width, mid).height < target) lo = mid else hi = mid
         }
         val layout = buildLayout(text, width, lo)
         val out = ArrayList<WordBox>()
         for (m in wordRegex.findAll(text)) {
+            val word = cleanWord(m.value)
+            if (word.isEmpty()) continue
             val line = layout.getLineForOffset(m.range.first)
             if (layout.getLineForOffset(m.range.last) != line) continue
             val x1 = layout.getPrimaryHorizontal(m.range.first)
@@ -344,7 +417,7 @@ class WordSnapshotter(
                         rect.left + maxOf(x1, x2),
                         rect.top + layout.getLineBottom(line)
                     ),
-                    m.value
+                    word
                 )
             )
         }
