@@ -8,14 +8,13 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 // Touch router for highlight mode. Single-finger drags highlight words.
-// Taps, long presses, pinches and vertical scrolls are handed off to the service.
+// Taps, long presses, pinches and swipes are handed off to the service.
 class HighlightOverlay(private val service: ReaderAccessibilityService) : View(service) {
 
     private val density = resources.displayMetrics.density
     private val slop = ViewConfiguration.get(service).scaledTouchSlop
     private val longPressMs = ViewConfiguration.getLongPressTimeout().toLong()
-    private val swipeMinPx = 28f * density
-    private val scrollStartPx = 32f * density
+    private val swipeMinPx = 40f * density
 
     private val loc = IntArray(2)
 
@@ -29,7 +28,6 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
     private var moved = false
     private var multiTouch = false
     private var longPressFired = false
-    private var scrollTriggered = false
 
     // Two-finger pinch state (screen coordinates)
     private var primaryId = MotionEvent.INVALID_POINTER_ID
@@ -77,7 +75,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
                 if (secondaryId == MotionEvent.INVALID_POINTER_ID) startPinch(e)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (longPressFired || scrollTriggered) return true
+                if (longPressFired) return true
                 if (multiTouch) {
                     if (pinchRecorded) samplePinch(e)
                     return true
@@ -88,22 +86,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
                     moved = true
                     removeCallbacks(longPressRunnable)
                 }
-                if (moved) {
-                    val dx = e.rawX - downRawX
-                    val dy = e.rawY - downRawY
-                    if (service.settings.replaySwipes &&
-                        abs(dy) >= scrollStartPx && abs(dy) > abs(dx) * 1.4f
-                    ) {
-                        // Vertical drag: start the page scroll right away
-                        scrollTriggered = true
-                        service.clearHighlight()
-                        val targetY = downRawY + dy * 3.5f
-                        val elapsed = (e.eventTime - downTime).coerceIn(100L, 220L)
-                        service.replaySwipe(downRawX, downRawY, downRawX, targetY, elapsed)
-                        return true
-                    }
-                    highlightAt(e.rawX, e.rawY)
-                }
+                if (moved) highlightAt(e.rawX, e.rawY)
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 if (pinchRecorded) {
@@ -113,18 +96,13 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPressRunnable)
-                if (scrollTriggered) {
-                    service.clearHighlight()
-                    resetGesture()
-                    return true
-                }
                 if (multiTouch) {
                     if (secondaryId != MotionEvent.INVALID_POINTER_ID && pinchTravel() > slop) {
                         val end = if (pinchEndTime > pinchStartTime) pinchEndTime else e.eventTime
                         service.replayPinch(
                             Path(path1),
                             Path(path2),
-                            (end - pinchStartTime).coerceIn(120L, 380L)
+                            (end - pinchStartTime).coerceIn(120L, 400L)
                         )
                     }
                 } else if (!longPressFired) {
@@ -144,7 +122,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
 
     // Called by the service after new word boxes arrive, so the held word stays highlighted
     fun rehighlightIfActive() {
-        if (touchDown && !multiTouch && !longPressFired && !scrollTriggered) {
+        if (touchDown && !multiTouch && !longPressFired) {
             highlightAt(lastRawX, lastRawY)
         }
     }
@@ -209,7 +187,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         hypot(p2LastX - p2StartX, p2LastY - p2StartY)
     )
 
-    // Fallback for a vertical drag that never triggered the early scroll
+    // Runs on ACTION_UP only. Replaying a gesture while a real finger is down gets cancelled by Android.
     private fun finishSingleTouch(e: MotionEvent) {
         if (!moved) {
             if (service.settings.replayTaps) service.performTap(downRawX, downRawY)
@@ -224,7 +202,7 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
                 downRawY,
                 e.rawX,
                 e.rawY,
-                (e.eventTime - downTime).coerceIn(100L, 260L)
+                e.eventTime - downTime
             )
         }
     }
@@ -259,7 +237,6 @@ class HighlightOverlay(private val service: ReaderAccessibilityService) : View(s
         moved = false
         multiTouch = false
         longPressFired = false
-        scrollTriggered = false
         primaryId = MotionEvent.INVALID_POINTER_ID
         secondaryId = MotionEvent.INVALID_POINTER_ID
         pinchRecorded = false
