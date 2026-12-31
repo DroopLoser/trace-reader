@@ -34,6 +34,7 @@ class SettingsStore(context: Context) {
         val DEFAULT_APPS: Set<String> = setOf(
             "com.android.chrome",
             "com.whatsapp",
+            "com.whatsapp.w4b",
             "com.google.android.apps.docs",
             "com.adobe.reader",
             "com.amazon.kindle"
